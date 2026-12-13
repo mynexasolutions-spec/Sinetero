@@ -14,7 +14,7 @@ import {
   processCheckout,
   verifyRazorpayPayment,
 } from '@/actions/checkout'
-import { getCurrentCustomerProfileForClient, sendEmailOtp, verifyEmailOtp } from '@/actions/auth'
+import { getCurrentCustomerProfileForClient, startGuestCheckout } from '@/actions/auth'
 import { useSite } from '@/components/SiteProvider'
 import { supportLink } from '@/lib/storeContact'
 import {
@@ -201,50 +201,8 @@ export default function CheckoutForm({
     zipCode: '',
   })
 
-  // OTP States for Guest Checkout
-  const [otpSent, setOtpSent] = useState(false)
-  const [otpCode, setOtpCode] = useState('')
-  const [otpPending, setOtpPending] = useState(false)
-  const [resendTimer, setResendTimer] = useState(60)
-  const [otpError, setOtpError] = useState('')
-
-  useEffect(() => {
-    let interval
-    if (otpSent && resendTimer > 0) {
-      interval = setInterval(() => {
-        setResendTimer((prev) => prev - 1)
-      }, 1000)
-    }
-    return () => clearInterval(interval)
-  }, [otpSent, resendTimer])
-
-  useEffect(() => {
-    if (otpSent) {
-      setResendTimer(60)
-    }
-  }, [otpSent])
-
-  // Temporarily lower header z-index and freeze scrolling when OTP modal is open
-  useEffect(() => {
-    const header = document.querySelector('header')
-    if (otpSent && !isLoggedIn) {
-      if (header) {
-        header.style.zIndex = '0'
-      }
-      document.body.style.overflow = 'hidden'
-    } else {
-      if (header) {
-        header.style.zIndex = ''
-      }
-      document.body.style.overflow = ''
-    }
-    return () => {
-      if (header) {
-        header.style.zIndex = ''
-      }
-      document.body.style.overflow = ''
-    }
-  }, [otpSent, isLoggedIn])
+  // Set while a customer with an account is being sent to the login page
+  const [leaving, setLeaving] = useState(false)
 
   // Coupon State
   const [couponCode, setCouponCode] = useState('')
@@ -557,65 +515,30 @@ export default function CheckoutForm({
       return
     }
 
-    if (!isLoggedIn) {
-      if (!otpSent) {
-        setOtpPending(true)
-        startTransition(async () => {
-          const res = await sendEmailOtp(profile.email, 'REGISTER', profile.fullName)
+    startTransition(async () => {
+      try {
+        if (!isLoggedIn) {
+          // Keeps what was typed if the page reloads as logged in, or goes to login.
+          saveCheckoutResume(profile)
+          const res = await startGuestCheckout(profile.fullName, profile.email, profile.phone)
           if (res?.accountExists) {
             // The button stays busy until the login page opens.
-            saveCheckoutResume(profile)
+            setLeaving(true)
             showToast(res.error, 'error')
             setTimeout(() => window.location.assign('/login?redirect=/checkout'), 1500)
             return
           }
-          setOtpPending(false)
           if (res?.error) {
             showToast(res.error, 'error')
-          } else {
-            setOtpSent(true)
-            showToast('Verification code sent to ' + profile.email, 'success')
+            return
           }
-        })
-        return
-      } else {
-        if (!otpCode || otpCode.length !== 6) {
-          showToast('Please enter a valid 6-digit verification code.', 'error')
-          return
+          window.dispatchEvent(new Event('sinetero-login-status-change'))
         }
-        setOtpPending(true)
-        startTransition(async () => {
-          const res = await verifyEmailOtp(
-            profile.email,
-            otpCode,
-            'NO_REDIRECT',
-            profile.fullName,
-            profile.phone
-          )
-          if (res?.error) {
-            setOtpPending(false)
-            setOtpError(res.error)
-            showToast(res.error, 'error')
-          } else if (res?.success) {
-            try {
-              window.dispatchEvent(new Event('sinetero-login-status-change'))
-              await executeOrderPlacement()
-              setOtpSent(false)
-            } catch (e) {
-              showToast(e.message || 'Error processing checkout', 'error')
-            } finally {
-              setOtpPending(false)
-            }
-          } else {
-            setOtpPending(false)
-          }
-        })
-        return
+        await executeOrderPlacement()
+      } catch (error) {
+        console.error('Checkout failed:', error)
+        showToast('Error processing checkout. Please try again.', 'error')
       }
-    }
-
-    startTransition(async () => {
-      await executeOrderPlacement()
     })
   }
 
@@ -1272,10 +1195,10 @@ export default function CheckoutForm({
 
               <button
                 type="submit"
-                disabled={pending || otpPending || !!quoteError || cart.length === 0}
+                disabled={pending || leaving || !!quoteError || cart.length === 0}
                 className="flex w-full items-center justify-center gap-3 rounded-xl bg-gold px-6 py-4 text-base font-extrabold text-ink shadow-gold transition-colors hover:bg-ink hover:text-white disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-gold disabled:hover:text-ink sm:text-lg"
               >
-                {pending || otpPending ? (
+                {pending || leaving ? (
                   <>
                     <Loader2 className="h-5 w-5 animate-spin" />
                     Processing...
@@ -1283,11 +1206,7 @@ export default function CheckoutForm({
                 ) : (
                   <>
                     <Lock className="h-5 w-5" />
-                    {isLoggedIn
-                      ? `${isOnline ? 'Pay Now' : 'Place Order'} • ${formatPrice(grandTotal)}`
-                      : otpSent
-                        ? 'Confirm OTP & Place Order'
-                        : 'Verify Email & Place Order'}
+                    {`${isOnline ? 'Pay Now' : 'Place Order'} • ${formatPrice(grandTotal)}`}
                   </>
                 )}
               </button>
@@ -1311,134 +1230,6 @@ export default function CheckoutForm({
           </div>
         </aside>
       </form>
-
-      {/* OTP verification for guests */}
-      {!isLoggedIn && otpSent && (
-        <div className="fixed inset-0 z-[9999] flex animate-fade-in items-center justify-center bg-ink/85 p-4 backdrop-blur-md">
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Verify your email"
-            className="relative max-h-[90vh] w-full max-w-md overflow-y-auto rounded-3xl bg-white text-center shadow-2xl"
-          >
-            <div className="bg-ink px-6 py-7 text-white">
-              <button
-                type="button"
-                onClick={() => setOtpSent(false)}
-                className="absolute right-4 top-4 rounded-full bg-white/10 p-2 transition-colors hover:bg-gold hover:text-ink"
-                aria-label="Close"
-              >
-                <X className="h-4 w-4" />
-              </button>
-              <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-gold text-ink">
-                <Lock className="h-6 w-6" />
-              </span>
-              <h3 className="mt-4 font-display text-2xl font-extrabold">Verify your email</h3>
-              <p className="mt-2 text-sm text-white/75">
-                We sent a 6-digit code to{' '}
-                <strong className="break-all text-white">{profile.email}</strong>. Enter it below to
-                confirm your order.
-              </p>
-            </div>
-
-            <div className="space-y-4 p-6">
-              <input
-                type="text"
-                inputMode="numeric"
-                autoComplete="one-time-code"
-                required
-                maxLength={6}
-                value={otpCode}
-                onChange={(e) => {
-                  setOtpCode(e.target.value.replace(/\D/g, ''))
-                  setOtpError('')
-                }}
-                aria-label="Verification code"
-                placeholder="123456"
-                className="w-full rounded-2xl border-2 border-border bg-cream px-4 py-3.5 text-center font-display text-2xl font-extrabold tracking-[0.5em] text-ink focus:border-ink focus:outline-none"
-              />
-
-              {otpError && (
-                <p role="alert" className="rounded-xl bg-rose-50 p-2.5 text-xs font-semibold text-rose-600">
-                  {otpError}
-                </p>
-              )}
-
-              <div className="text-xs">
-                {resendTimer > 0 ? (
-                  <span className="text-muted">
-                    Resend code in <strong className="text-ink">{resendTimer}s</strong>
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      setOtpPending(true)
-                      const res = await sendEmailOtp(profile.email, 'REGISTER', profile.fullName)
-                      setOtpPending(false)
-                      if (res?.error) {
-                        showToast(res.error, 'error')
-                      } else {
-                        setResendTimer(60)
-                        showToast('Verification code resent successfully.', 'success')
-                      }
-                    }}
-                    className="font-bold text-gold hover:underline"
-                  >
-                    Resend verification code
-                  </button>
-                )}
-              </div>
-
-              <div className="flex gap-3 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setOtpSent(false)}
-                  className="flex-1 rounded-full border border-border py-3.5 text-sm font-bold text-ink transition-colors hover:border-ink"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  disabled={otpPending || otpCode.length !== 6}
-                  onClick={() => {
-                    setOtpPending(true)
-                    startTransition(async () => {
-                      const res = await verifyEmailOtp(
-                        profile.email,
-                        otpCode,
-                        'NO_REDIRECT',
-                        profile.fullName,
-                        profile.phone
-                      )
-                      if (res?.error) {
-                        setOtpPending(false)
-                        setOtpError(res.error)
-                        showToast(res.error, 'error')
-                      } else if (res?.success) {
-                        try {
-                          window.dispatchEvent(new Event('sinetero-login-status-change'))
-                          await executeOrderPlacement()
-                          setOtpSent(false)
-                        } catch (e) {
-                          showToast(e.message || 'Error processing checkout', 'error')
-                        } finally {
-                          setOtpPending(false)
-                        }
-                      } else {
-                        setOtpPending(false)
-                      }
-                    })
-                  }}
-                  className="flex flex-1 items-center justify-center rounded-full bg-gold py-3.5 text-sm font-extrabold text-ink transition-colors hover:bg-ink hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {otpPending ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Verify & Order'}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
     </>
   )
 }

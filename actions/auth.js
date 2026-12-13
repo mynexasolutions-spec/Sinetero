@@ -1,6 +1,7 @@
 'use server'
 
 import crypto from 'crypto'
+import { headers } from 'next/headers'
 import { redirect } from 'next/navigation'
 import { revalidatePath } from 'next/cache'
 import { createClient } from '@/lib/supabase/server'
@@ -16,6 +17,7 @@ const RESET_TTL_MS = 30 * 60 * 1000
 const MAX_OTP_ATTEMPTS = 5
 const RESEND_COOLDOWN_MS = 60 * 1000
 const MAX_CODES_PER_HOUR = 5
+const MAX_GUEST_ACCOUNTS_PER_HOUR = 10
 
 const DEMO_ERROR = 'Demo mode: connect Supabase (see README) to enable accounts.'
 
@@ -191,6 +193,110 @@ export async function loginWithCredentials(identifier, password) {
   }
 }
 
+// Signs this browser in to an account the server has just decided it may use.
+async function openSession(admin, supabase, email) {
+  const { data: link, error: linkError } = await admin.auth.admin.generateLink({
+    type: 'magiclink',
+    email,
+  })
+  if (linkError) throw linkError
+
+  const { data, error } = await supabase.auth.verifyOtp({
+    type: 'email',
+    token_hash: link.properties.hashed_token,
+  })
+  if (error) throw error
+  return data.user
+}
+
+// Anyone can reach guest checkout, so each network gets a limited number of new
+// accounts an hour. The address is stored only as a hash.
+async function tooManyGuests(admin) {
+  const forwarded = (await headers()).get('x-forwarded-for') || ''
+  const key = `guest:${hashSecret(forwarded.split(',')[0].trim() || 'unknown')}`
+  const hourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString()
+
+  const { count, error } = await admin
+    .from('email_otps')
+    .select('id', { count: 'exact', head: true })
+    .eq('email', key)
+    .eq('purpose', 'guest')
+    .gte('created_at', hourAgo)
+  if (error) throw error
+  if (count >= MAX_GUEST_ACCOUNTS_PER_HOUR) return true
+
+  const { error: insertError } = await admin.from('email_otps').insert({
+    email: key,
+    otp: 'guest',
+    purpose: 'guest',
+    expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+  })
+  if (insertError) throw insertError
+  return false
+}
+
+// Checkout without an emailed code. Only a new email gets an account this way: an
+// existing account is never opened without its password or a code.
+export async function startGuestCheckout(fullName, email, phone) {
+  if (isDemoMode) return { error: DEMO_ERROR }
+
+  const name = clean(fullName, 80)
+  const address = cleanEmail(email)
+  const mobile = normalizeMobile(clean(phone, 20))
+  const exists = {
+    error: 'An account with this email already exists. Please log in.',
+    accountExists: true,
+  }
+
+  if (!name) return { error: 'Please enter your full name.' }
+  if (!isValidEmail(address)) return { error: 'Please enter a valid email address.' }
+  if (!isMobile(mobile)) return { error: `${MOBILE_HINT}.` }
+
+  try {
+    const supabase = await createClient()
+    const {
+      data: { user },
+    } = await supabase.auth.getUser()
+    if (user) return { success: true }
+
+    if (address === cleanEmail(process.env.ADMIN_EMAIL)) return exists
+
+    const admin = createAdminClient()
+    if (await findProfileByEmail(admin, address)) return exists
+    if (await tooManyGuests(admin)) {
+      return { error: 'Too many new orders from this network. Please try again in an hour.' }
+    }
+
+    const { data: created, error: createError } = await admin.auth.admin.createUser({
+      email: address,
+      email_confirm: true,
+      user_metadata: { full_name: name, phone: mobile },
+      app_metadata: { guest_checkout: true },
+    })
+    if (createError) {
+      if (createError.code === 'email_exists') return exists
+      throw createError
+    }
+
+    const { error: profileError } = await admin.from('profiles').upsert({
+      id: created.user.id,
+      email: address,
+      full_name: name,
+      phone: mobile,
+      role: 'customer',
+    })
+    if (profileError) throw profileError
+
+    await openSession(admin, supabase, address)
+  } catch (e) {
+    console.error('Guest checkout error:', e)
+    return { error: 'Could not start the order. Please try again.' }
+  }
+
+  revalidatePath('/', 'layout')
+  return { success: true }
+}
+
 export async function sendEmailOtp(email, mode, fullName) {
   if (isDemoMode) return { error: DEMO_ERROR }
 
@@ -323,18 +429,16 @@ export async function verifyEmailOtp(email, otp, redirectTo, fullName, phone, pa
     }
 
     // Email ownership is proven, so open a normal Supabase session.
-    const { data: link, error: linkError } = await admin.auth.admin.generateLink({
-      type: 'magiclink',
-      email: address,
-    })
-    if (linkError) throw linkError
-
     const supabase = await createClient()
-    const { error: sessionError } = await supabase.auth.verifyOtp({
-      type: 'email',
-      token_hash: link.properties.hashed_token,
-    })
-    if (sessionError) throw sessionError
+    const user = await openSession(admin, supabase, address)
+
+    // A guest order may have been placed with this address by someone else:
+    // now that the owner has proven it, every other session is ended.
+    if (user?.app_metadata?.guest_checkout) {
+      const { error: othersError } = await supabase.auth.signOut({ scope: 'others' })
+      if (othersError) throw othersError
+      await admin.auth.admin.updateUserById(user.id, { app_metadata: { guest_checkout: false } })
+    }
   } catch (e) {
     console.error('OTP verify error:', e)
     return { error: 'Verification failed. Please try again.' }
@@ -413,6 +517,17 @@ export async function resetPasswordWithToken(token, newPassword) {
       password: String(newPassword),
     })
     if (updateError) throw updateError
+
+    // A new password ends every earlier login of this account.
+    const supabase = await createClient()
+    const { error: signInError } = await supabase.auth.signInWithPassword({
+      email: rows[0].email,
+      password: String(newPassword),
+    })
+    const { error: signOutError } = signInError
+      ? { error: signInError }
+      : await supabase.auth.signOut({ scope: 'global' })
+    if (signOutError) console.error('Could not end the other sessions:', signOutError)
 
     revalidatePath('/', 'layout')
     return { success: true }

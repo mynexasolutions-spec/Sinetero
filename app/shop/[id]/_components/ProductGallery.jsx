@@ -127,7 +127,7 @@ export default function ProductGallery({
       document.body.style.overflow = originalOverflow
       window.removeEventListener('keydown', handleKeyDown)
     }
-  }, [isLightboxOpen, displayImages.length])
+  }, [isLightboxOpen, displayImages.length, activeIndex])
 
   const showPrevious = () => {
     setActiveIndex((index) => (index === 0 ? displayImages.length - 1 : index - 1))
@@ -274,6 +274,7 @@ export default function ProductGallery({
 
         <div
           className="relative z-[1] h-full w-full cursor-zoom-in"
+          style={{ touchAction: 'pan-y pinch-zoom' }}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
@@ -329,19 +330,25 @@ export default function ProductGallery({
               <ChevronRight className="h-6 w-6" />
             </button>
 
-            <div className="absolute bottom-4 left-4 z-20 flex items-center gap-2 rounded-full bg-ink/60 px-3 py-2">
-              {displayImages.map((_, index) => (
-                <button
-                  key={index}
-                  type="button"
-                  onClick={() => setActiveIndex(index)}
-                  aria-label={`Jump to image ${index + 1}`}
-                  className={`h-2.5 w-2.5 rounded-full transition-colors ${
-                    activeIndex === index ? 'bg-gold-bright' : 'bg-white/60'
-                  }`}
-                />
-              ))}
-            </div>
+            {displayImages.length > 8 ? (
+              <span className="absolute bottom-4 left-4 z-20 rounded-full bg-ink/60 px-3 py-1.5 text-xs font-bold text-white">
+                {activeIndex + 1} / {displayImages.length}
+              </span>
+            ) : (
+              <div className="absolute bottom-4 left-4 z-20 flex items-center gap-2 rounded-full bg-ink/60 px-3 py-2">
+                {displayImages.map((_, index) => (
+                  <button
+                    key={index}
+                    type="button"
+                    onClick={() => setActiveIndex(index)}
+                    aria-label={`Jump to image ${index + 1}`}
+                    className={`h-2.5 w-2.5 rounded-full transition-colors ${
+                      activeIndex === index ? 'bg-gold-bright' : 'bg-white/60'
+                    }`}
+                  />
+                ))}
+              </div>
+            )}
           </>
         )}
 
@@ -410,7 +417,10 @@ export default function ProductGallery({
             )}
           </div>
 
-          <div className="flex justify-center gap-2 py-4 border-t border-white/10 overflow-x-auto px-4">
+          <div
+            className="flex gap-2 py-4 border-t border-white/10 overflow-x-auto px-4"
+            style={{ justifyContent: 'safe center' }}
+          >
             {displayImages.map((img, i) => (
               <button
                 key={i}
@@ -419,7 +429,7 @@ export default function ProductGallery({
                   activeIndex === i ? 'border-[#FDB714]' : 'border-transparent opacity-60'
                 }`}
               >
-                <Image src={img} alt="Thumb" fill className="object-cover" />
+                <Image src={img} alt="Thumb" fill sizes="48px" className="object-cover" />
               </button>
             ))}
           </div>

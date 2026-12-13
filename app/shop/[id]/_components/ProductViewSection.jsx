@@ -27,34 +27,42 @@ export default function ProductViewSection({
 
   const [galleryIndex, setGalleryIndex] = useState(0)
 
-  // Clean flat list of image URLs
-  const allImageUrls = useMemo(() => {
-    if (images && images.length > 0) {
-      return images.map((img) => img.image_url)
+  // Every colour's photos in one slider, in the same order as the colour buttons.
+  // Photos without a colour come last.
+  const gallery = useMemo(() => {
+    const colors = product.colors || []
+    const key = (value) => String(value || '').toLowerCase().trim()
+    const list = (images || []).map((img) => ({
+      url: img.image_url,
+      color: colors.find((c) => key(c.name) === key(img.color_name))?.name || '',
+    }))
+    if (list.length === 0) return [{ url: '/images/fallback.svg', color: '' }]
+
+    const rank = ({ color }) => {
+      const position = colors.findIndex((c) => c.name === color)
+      return position === -1 ? colors.length : position
     }
-    return ['/images/fallback.svg']
-  }, [images])
+    return list.sort((a, b) => rank(a) - rank(b))
+  }, [images, product.colors])
 
-  // Gallery for the selected color only. If this product doesn't tag any
-  // image with that color (e.g. no per-color photos were uploaded), fall
-  // back to the full gallery rather than showing an empty one.
-  const displayedImageUrls = useMemo(() => {
-    if (!selectedColor || !images || images.length === 0) return allImageUrls
+  const imageUrls = useMemo(() => gallery.map((item) => item.url), [gallery])
 
-    const normalizedColor = selectedColor.toLowerCase().trim()
-    const colorMatches = images
-      .filter((img) => img.color_name?.toLowerCase().trim() === normalizedColor)
-      .map((img) => img.image_url)
-
-    return colorMatches.length > 0 ? colorMatches : allImageUrls
-  }, [images, allImageUrls, selectedColor])
-
-  // Handle color change — the gallery itself is filtered to this color via
-  // displayedImageUrls above, so just reset the slider back to the first image.
+  // Picking a colour slides to its first photo, when it has one.
   const handleColorChange = (colorName) => {
     setSelectedColor(colorName)
-    setGalleryIndex(0)
+    const first = gallery.findIndex((item) => item.color === colorName)
+    if (first !== -1) setGalleryIndex(first)
   }
+
+  // Sliding to another colour's photo picks that colour.
+  const handleSlide = (index) => {
+    setGalleryIndex(index)
+    const color = gallery[index]?.color
+    if (color) setSelectedColor(color)
+  }
+
+  // The cart shows the photo of the colour that was picked.
+  const cartImage = gallery.find((item) => item.color === selectedColor)?.url || gallery[0].url
 
   // Combine information into specifications if not provided
   const combinedSpecs = useMemo(() => {
@@ -81,11 +89,11 @@ export default function ProductViewSection({
         {/* Left Column: Vertical Gallery & Showcase */}
         <div className="w-full">
           <ProductGallery
-            images={displayedImageUrls}
+            images={imageUrls}
             productName={product.name}
             badge={product.badge || undefined}
             selectedIndex={galleryIndex}
-            onSelectIndex={(newIdx) => setGalleryIndex(newIdx)}
+            onSelectIndex={handleSlide}
             wishlisted={wishlisted}
             onToggleWishlist={() => wishlistRef.current?.()}
           />
@@ -102,7 +110,7 @@ export default function ProductViewSection({
               review_count: product.review_count,
               sold_count: product.sold_count,
               short_description: product.short_description,
-              image_url: allImageUrls[0],
+              image_url: cartImage,
               category_name: categoryName,
               colors: uniqueColors,
               variants: variants,
